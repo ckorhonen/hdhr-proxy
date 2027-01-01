@@ -1,0 +1,240 @@
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::stream::unfold;
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::TcpListener;
+
+use crate::config::Config;
+use crate::lineup::{resolve_channel, LineupCache, LineupStatus};
+use crate::metrics::{Metrics, MetricsSnapshot};
+use crate::mux::TunerMux;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub mux: Arc<TunerMux>,
+    pub lineup: Arc<LineupCache>,
+    pub metrics: Arc<Metrics>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscoverJson {
+    #[serde(rename = "FriendlyName")]
+    friendly_name: String,
+    #[serde(rename = "ModelNumber")]
+    model_number: String,
+    #[serde(rename = "FirmwareName")]
+    firmware_name: String,
+    #[serde(rename = "FirmwareVersion")]
+    firmware_version: String,
+    #[serde(rename = "DeviceID")]
+    device_id: String,
+    #[serde(rename = "BaseURL")]
+    base_url: String,
+    #[serde(rename = "LineupURL")]
+    lineup_url: String,
+    #[serde(rename = "TunerCount")]
+    tuner_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct StatsJson {
+    active_tuners: usize,
+    grace_tuners: usize,
+    max_tuners: usize,
+    metrics: MetricsSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    duration: Option<f64>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/discover.json", get(discover_json))
+        .route("/lineup.json", get(lineup_json))
+        .route("/lineup_status.json", get(lineup_status_json))
+        .route("/status.json", get(status_json))
+        .route("/device.xml", get(device_xml))
+        .route("/auto/{channel}", get(stream_channel))
+        .route("/tuner/{channel}", get(stream_channel))
+        .route("/healthz", get(healthz))
+        .route("/api/stats", get(api_stats))
+        .route("/metrics", get(prometheus_metrics))
+        .with_state(state)
+}
+
+/// Binds a tuned TCP listener (`SO_REUSEADDR`, `TCP_NODELAY`, configurable `SO_SNDBUF`).
+pub fn bind_tuned_listener(addr: SocketAddr, sndbuf_bytes: usize) -> std::io::Result<TcpListener> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nodelay(true)?;
+    if sndbuf_bytes > 0 {
+        let _ = sock.set_send_buffer_size(sndbuf_bytes);
+    }
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    sock.set_nonblocking(true)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
+}
+
+async fn discover_json(State(state): State<AppState>) -> Json<DiscoverJson> {
+    let base = state.config.base_url();
+    Json(DiscoverJson {
+        friendly_name: state.config.friendly_name.clone(),
+        model_number: "HDHR5-4K".to_string(),
+        firmware_name: "hdhr-proxy".to_string(),
+        firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+        device_id: state.config.device_id.clone(),
+        lineup_url: format!("{base}/lineup.json"),
+        base_url: base,
+        tuner_count: state.config.max_tuners,
+    })
+}
+
+async fn lineup_json(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.lineup.get().await)
+}
+
+async fn lineup_status_json() -> Json<LineupStatus> {
+    Json(LineupStatus::default())
+}
+
+async fn status_json(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.mux.status_json())
+}
+
+async fn device_xml(State(state): State<AppState>) -> Response {
+    let base = state.config.base_url();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <URLBase>{base}</URLBase>
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
+    <friendlyName>{name}</friendlyName>
+    <manufacturer>SiliconDust</manufacturer>
+    <modelName>HDHR5-4K</modelName>
+    <modelNumber>HDHR5-4K</modelNumber>
+    <serialNumber>{id}</serialNumber>
+    <UDN>uuid:{id}</UDN>
+  </device>
+</root>"#,
+        base = base,
+        name = state.config.friendly_name,
+        id = state.config.device_id
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok\n")
+}
+
+async fn api_stats(State(state): State<AppState>) -> Json<StatsJson> {
+    let (active_tuners, grace_tuners) = state.mux.counts();
+    Json(StatsJson {
+        active_tuners,
+        grace_tuners,
+        max_tuners: state.config.max_tuners,
+        metrics: state.metrics.snapshot(),
+    })
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let (active, grace) = state.mux.counts();
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.to_prometheus(active, grace),
+    )
+        .into_response()
+}
+
+async fn stream_channel(
+    State(state): State<AppState>,
+    Path(raw_channel): Path<String>,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let channel = resolve_channel(&raw_channel, &state.config.lineup);
+    if channel.is_empty() || channel.len() > 16 {
+        return (StatusCode::BAD_REQUEST, "invalid channel\n").into_response();
+    }
+
+    let Some(lease) = state.mux.subscribe(&channel) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "all tuners busy\n").into_response();
+    };
+
+    let deadline = query
+        .duration
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| Instant::now() + Duration::from_secs_f64(d));
+    let metrics = Arc::clone(&state.metrics);
+
+    let stream = unfold(
+        (lease, deadline, metrics),
+        |(mut lease, deadline, metrics)| async move {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return None;
+                }
+            }
+            let next = if let Some(dl) = deadline {
+                let rem = dl.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, lease.reader.next_chunk()).await {
+                    Ok(v) => v,
+                    Err(_) => return None,
+                }
+            } else {
+                lease.reader.next_chunk().await
+            };
+
+            let (chunk, overrun): (Bytes, bool) = next?;
+            if overrun {
+                metrics.client_overruns.fetch_add(1, Ordering::Relaxed);
+            }
+            metrics
+                .bytes_out
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            Some((
+                Ok::<Bytes, std::io::Error>(chunk),
+                (lease, deadline, metrics),
+            ))
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp2t")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}

@@ -1,0 +1,10 @@
+services:
+  hdhr-proxy:
+    build: .
+    container_name: hdhr-proxy
+    restart: unless-stopped
+    # Host networking enables UDP 65001 broadcast discovery from Apple TV / Plex / Channels.
+    network_mode: host
+    volumes:
+      - ./config.local.toml:/etc/hdhr-proxy/config.toml:ro
+    command: ["--config", "/etc/hdhr-proxy/config.toml"]

@@ -1,0 +1,67 @@
+# Example configuration for hdhr-proxy.
+# Copy to config.local.toml and edit for your LAN.
+
+# Upstream physical HDHomeRun base URL (no trailing slash).
+# Streaming automatically uses port 5004 when no explicit port is given.
+upstream_url = "http://192.168.1.50"
+# Optional explicit stream base URL override:
+# upstream_stream_url = "http://192.168.1.50:5004"
+
+# HTTP bind address for the virtual HDHomeRun server.
+bind_addr = "0.0.0.0:5004"
+
+# Advertised host:port embedded in /discover.json, /lineup.json, and UDP replies.
+# Set this to the LAN IP of the host running hdhr-proxy.
+advertise_addr = "192.168.1.10:5004"
+
+# 8-hex-digit HDHomeRun device ID (must pass the SiliconDust checksum).
+device_id = "10F00005"
+friendly_name = "HDHomeRun Proxy"
+
+# Maximum number of upstream physical tuners this proxy may allocate simultaneously.
+max_tuners = 4
+
+# Ring buffer sizing (each chunk holds read_chunk_packets * 188 bytes).
+# 174 packets = 32,712 bytes (~32 KiB). 512 chunks ≈ 16 MiB per active channel.
+ring_capacity_chunks = 512
+read_chunk_packets = 174
+prebuffer_chunks = 16
+
+# Keep an upstream tuner warm after the last client disconnects for instant re-tuning.
+grace_period_ms = 5000
+
+# Exponential backoff settings for transparent upstream reconnects.
+reconnect_initial_ms = 250
+reconnect_max_ms = 2000
+reconnect_max_attempts = 8
+
+# Broadcast discovery responder (SiliconDust binary UDP protocol).
+udp_discovery = true
+udp_bind_addr = "0.0.0.0:65001"
+
+# Kernel TCP send buffer size (bytes) on downstream streaming sockets.
+tcp_sndbuf_bytes = 524288
+
+# Lineup cache TTL in seconds.
+lineup_cache_ttl_secs = 60
+
+[lineup]
+# Filter out DRM-encrypted ATSC 3.0 channels that third-party players cannot decode.
+hide_drm = true
+
+# Only expose channels starred as favorites on the upstream tuner.
+favorites_only = false
+
+# Explicit virtual channel filters (guide numbers).
+hide_channels = []
+allow_channels = []
+
+# Optional channel remapping: expose key as an alias pointing to upstream target value.
+[lineup.channel_aliases]
+# "7.1" = "107.1"
+
+# Optional external stdin->stdout subprocess filter (e.g., audio-only remux via ffmpeg).
+# Leave unset for pure zero-copy passthrough.
+# [stream_filter]
+# program = "ffmpeg"
+# args = ["-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-c:v", "copy", "-c:a", "ac3", "-f", "mpegts", "pipe:1"]

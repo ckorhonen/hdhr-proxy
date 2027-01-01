@@ -1,0 +1,6 @@
+/target
+*.ts
+*.env
+.env
+config.local.toml
+.DS_Store

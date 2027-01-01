@@ -1,0 +1,42 @@
+[package]
+name = "hdhr-proxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Formally verified, zero-copy Rust HDHomeRun virtual tuner & ring-buffer proxy"
+repository = "https://github.com/ckorhonen/hdhr-proxy"
+readme = "README.md"
+keywords = ["hdhomerun", "mpeg-ts", "streaming", "proxy", "atsc"]
+categories = ["multimedia::video", "network-programming"]
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1"
+futures-util = "0.3"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.5"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
+proptest = "1"
+
+[[bench]]
+name = "throughput"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

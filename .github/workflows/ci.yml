@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Z3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends z3
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (unit, model check, proptest, E2E)
+        run: cargo test
+
+      - name: Z3 SMT-LIB2 proofs
+        run: |
+          for f in proofs/*.smt2; do
+            echo "=== $f ==="
+            out="$(z3 "$f")"
+            echo "$out"
+            echo "$out" | grep -qvE '^unsat$' && exit 1 || true
+          done
+
+      - name: Compile benchmarks
+        run: cargo bench --no-run
