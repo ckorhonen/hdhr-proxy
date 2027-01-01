@@ -27,8 +27,8 @@ flowchart LR
 - **Grace Period & Instant Re-Tune:** Keeps the upstream tuner warm briefly after the last client disconnects (`5 s` default). Re-tuning within the window serves from memory in sub-millisecond TTFB; if a new channel needs a slot on a full pool, the oldest grace slot is evicted immediately.
 - **Transparent Auto-Reconnect:** Exponential-backoff reconnects keep downstream HTTP streams open across transient upstream EOFs or network hiccups.
 - **188-Byte MPEG-TS Framing & PAT/PMT Priming:** Guarantees emitted chunks are exact multiples of 188 bytes starting with `0x47`, tracks TEI/CC/sync metrics, and caches PAT/PMT packets for late-joining clients.
-- **HDHomeRun Firmware Compatibility:** Automatically streams from port `:5004` when `upstream_url` omits a port, preserves/rewrites `DashStreamURL` (ATSC 3.0 `dashstream`), validates the 8-hex-digit HDHomeRun Device ID checksum, and speaks the binary UDP `65001` discovery protocol with IEEE CRC-32 validation.
-- **Lineup Filtering & Aliases:** Hide `DRM=1` ATSC 3.0 channels, restrict to favorites, hide/allow specific guide numbers, or remap virtual channels (e.g., `"7.1" = "107.1"`).
+- **HDHomeRun Firmware Compatibility:** Automatically streams from port `:5004` when `upstream_url` omits a port, omits `DashStreamURL` until native DASH streaming is supported (avoiding serving MPEG-TS on a DASH URL), validates the 8-hex-digit HDHomeRun Device ID checksum, and speaks the binary UDP `65001` discovery protocol with IEEE CRC-32 validation.
+- **Lineup Filtering & Aliases:** Hide `DRM=1` ATSC 3.0 channels, restrict to favorites, hide/allow specific guide numbers, or remap virtual channels (e.g., `"7.1" = "107.1"`). Aliases respect all active filters and inherit their target's metadata, and lineup refreshes coalesce via singleflight locking with failure backoff.
 - **Optional External Filter Hook:** Configure `[stream_filter]` (e.g., an `ffmpeg` audio-only remux pipeline) when needed; unset by default for pure zero-copy passthrough.
 - **Built-In Observability:** Lock-free counters exported at `/api/stats` (JSON) and `/metrics` (Prometheus), plus `/healthz` and `/status.json`.
 
@@ -38,10 +38,10 @@ Core state-machine and buffer invariants are backed by **three layers** of verif
 
 | Layer | Coverage | Result |
 |---|---|---|
-| **Z3 SMT-LIB2 proofs** (`proofs/*.smt2`) | `16` deductive theorems across `ring_buffer.smt2` (`P1`–`P5`), `tuner_mux.smt2` (`M1`–`M5` / `7` checks), and `ts_framer.smt2` (`T1`–`T3` / `4` checks) | **All `unsat`** (no counterexamples exist) |
-| **Exhaustive BFS model check** (`tests/model_check.rs`) | Explicit-state exploration over the real `PoolCore` struct (capacity bounds, grace biconditional, no false rejection, upstream failure generation safety, drain liveness) | **`607` unique states, `3,885` transitions verified** |
-| **Property-based fuzzing** (`tests/proptest_suite.rs`) | Random byte splits/garbage for `TsFramer`, random push/read/lag schedules for `RingBuffer`, TLV/CRC bitflip fuzzing for `DiscoveryPacket`, Device ID checksums, DRM lineup filter invariants | **`5/5` suites passing** *(caught and eliminated a real `prebuf == 0` overrun-flag edge case during development)* |
-| **E2E integration tests** (`tests/integration_e2e.rs`) | In-process mock HDHomeRun server verifying 1-to-4 sharing, grace reuse/eviction, `503` full rejection, transparent upstream reconnect, DRM filtering, and UDP `65001` discovery round-trip | **`4/4` passing** |
+| **Z3 SMT-LIB2 proofs** (`proofs/*.smt2`) | `16` deductive checks across `ring_buffer.smt2` (`P1`–`P5`), `tuner_mux.smt2` (`M1`–`M5`), and `ts_framer.smt2` (`T1`–`T4`, including `pending_out` conservation) | **All `unsat`** (no counterexamples exist) |
+| **Exhaustive BFS model check** (`tests/model_check.rs`) | Explicit-state exploration over the real `PoolCore` struct (capacity bounds, grace biconditional, no false rejection, occupied & reallocated stale-generation safety, `clear()`, drain liveness) | **`607` unique states, `3,885` transitions verified** |
+| **Property-based fuzzing** (`tests/proptest_suite.rs`) | Random byte splits/garbage and exact byte conservation for `TsFramer`, random push/read/lag schedules for `RingBuffer`, TLV/CRC bitflip fuzzing for `DiscoveryPacket`, Device ID checksums, DRM + alias lineup filter invariants | **`5/5` suites passing** *(caught and eliminated a real `prebuf == 0` overrun-flag edge case during development)* |
+| **E2E integration tests** (`tests/integration_e2e.rs`) | In-process mock HDHomeRun server verifying 1-to-4 sharing, grace reuse/eviction, `503` full rejection, empty-`200` retry exhaustion, stalled-upstream read timeout/reconnect, singleflight lineup refresh & error backoff, observable filtered-subprocess cleanup, silent-filter & noisy-filter non-starving timeouts, empty-`200` EOF, broken-stdin, post-progress stalled-stdin, nonzero-exit, and truncated-body filter retry exhaustion, clean shutdown, `400` invalid duration, `DashStreamURL` omission, and UDP `65001` discovery round-trip | **`16/16` passing** |
 
 Run the entire verification gate locally:
 

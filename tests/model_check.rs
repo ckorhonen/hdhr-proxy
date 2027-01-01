@@ -117,24 +117,57 @@ fn exhaustive_bfs_pool_core_invariants_and_liveness() {
             }
         }
 
-        // Action 4: simulate upstream failure on each occupied slot.
+        // Action 4: simulate upstream failure on each occupied slot, AND verify stale-generation
+        // safety both while occupied and after removal + reallocation of the same channel.
         let occupied: Vec<(String, u64)> = core
             .slots()
             .iter()
             .map(|(ch, s)| (ch.clone(), s.generation))
             .collect();
         for (ch, gen) in occupied {
+            // (a) Stale generation while channel is STILL occupied must be a strict no-op.
+            let mut stale_live = core.clone();
+            assert!(!stale_live.upstream_failed(&ch, gen.wrapping_add(1)));
+            assert_eq!(
+                stale_live, core,
+                "stale upstream_failed mutated an occupied slot"
+            );
+
+            // (b) Current generation removes the slot.
             let mut next = core.clone();
             assert!(next.upstream_failed(&ch, gen));
-            // Stale generation failure must be a safe no-op.
-            assert!(!next.upstream_failed(&ch, gen.wrapping_add(999)));
             transitions += 1;
             next.check_invariants().unwrap();
+
+            // (c) Reallocating the same channel assigns a fresh generation; delayed failure
+            // from the original generation must leave the new slot completely intact.
+            let mut realloc = next.clone();
+            if let SubscribeDecision::AllocateNew { generation: gen2 }
+            | SubscribeDecision::EvictGraceAndAllocate {
+                generation: gen2, ..
+            } = realloc.subscribe(&ch, now_ms)
+            {
+                assert_ne!(gen2, gen);
+                let snapshot = realloc.clone();
+                assert!(!realloc.upstream_failed(&ch, gen));
+                assert_eq!(
+                    realloc, snapshot,
+                    "delayed stale failure disturbed reallocated slot"
+                );
+                realloc.check_invariants().unwrap();
+            }
+
             let key = canonicalize(now_ms, &next);
             if visited.insert(key) {
                 queue.push_back((now_ms, next));
             }
         }
+
+        // Verify clear() always yields a valid empty pool.
+        let mut cleared = core.clone();
+        cleared.clear();
+        cleared.check_invariants().unwrap();
+        assert_eq!(cleared.slot_count(), 0);
     }
 
     println!(

@@ -3,11 +3,15 @@
 FROM rust:1.88-slim AS builder
 WORKDIR /app
 
-COPY Cargo.toml Cargo.lock* ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && echo "" > src/lib.rs \
-    && cargo build --release --bin hdhr-proxy || true
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src benches \
+    && echo "fn main() {}" > src/main.rs \
+    && echo "" > src/lib.rs \
+    && echo "fn main() {}" > benches/throughput.rs \
+    && cargo build --release --bin hdhr-proxy --locked
 
 COPY src ./src
+COPY benches ./benches
 RUN touch src/main.rs src/lib.rs && cargo build --release --bin hdhr-proxy --locked
 
 FROM debian:bookworm-slim AS runtime

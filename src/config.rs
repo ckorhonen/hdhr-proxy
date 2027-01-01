@@ -40,6 +40,12 @@ pub struct Config {
     pub reconnect_initial_ms: u64,
     pub reconnect_max_ms: u64,
     pub reconnect_max_attempts: u32,
+    pub upstream_connect_timeout_ms: u64,
+    pub upstream_header_timeout_ms: u64,
+    pub upstream_read_timeout_ms: u64,
+    pub lineup_timeout_ms: u64,
+    pub lineup_error_backoff_ms: u64,
+    pub shutdown_drain_ms: u64,
     pub udp_discovery: bool,
     pub udp_bind_addr: String,
     pub tcp_sndbuf_bytes: usize,
@@ -82,6 +88,12 @@ impl Default for Config {
             reconnect_initial_ms: 250,
             reconnect_max_ms: 2000,
             reconnect_max_attempts: 8,
+            upstream_connect_timeout_ms: 5000,
+            upstream_header_timeout_ms: 10_000,
+            upstream_read_timeout_ms: 10_000,
+            lineup_timeout_ms: 5000,
+            lineup_error_backoff_ms: 5000,
+            shutdown_drain_ms: 5000,
             udp_discovery: true,
             udp_bind_addr: "0.0.0.0:65001".to_string(),
             tcp_sndbuf_bytes: 524_288,
@@ -143,6 +155,24 @@ impl Config {
                 "reconnect_max_ms ({}) must be >= reconnect_initial_ms ({})",
                 self.reconnect_max_ms, self.reconnect_initial_ms
             )));
+        }
+        for (name, val) in [
+            (
+                "upstream_connect_timeout_ms",
+                self.upstream_connect_timeout_ms,
+            ),
+            (
+                "upstream_header_timeout_ms",
+                self.upstream_header_timeout_ms,
+            ),
+            ("upstream_read_timeout_ms", self.upstream_read_timeout_ms),
+            ("lineup_timeout_ms", self.lineup_timeout_ms),
+            ("lineup_error_backoff_ms", self.lineup_error_backoff_ms),
+            ("shutdown_drain_ms", self.shutdown_drain_ms),
+        ] {
+            if val == 0 {
+                return Err(ConfigError::Invalid(format!("{name} must be > 0")));
+            }
         }
         if !validate_device_id_hex(&self.device_id) {
             return Err(ConfigError::Invalid(format!(

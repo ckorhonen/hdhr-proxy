@@ -61,6 +61,57 @@ struct StreamQuery {
     duration: Option<f64>,
 }
 
+pub fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn build_device_xml(base_url: &str, friendly_name: &str, device_id: &str) -> String {
+    let base = xml_escape(base_url);
+    let name = xml_escape(friendly_name);
+    let id = xml_escape(device_id);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <specVersion><major>1</major><minor>0</minor></specVersion>
+  <URLBase>{base}</URLBase>
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
+    <friendlyName>{name}</friendlyName>
+    <manufacturer>SiliconDust</manufacturer>
+    <modelName>HDHR5-4K</modelName>
+    <modelNumber>HDHR5-4K</modelNumber>
+    <serialNumber>{id}</serialNumber>
+    <UDN>uuid:{id}</UDN>
+  </device>
+</root>"#
+    )
+}
+
+fn parse_deadline(duration_opt: Option<f64>) -> Result<Option<Instant>, &'static str> {
+    let Some(d) = duration_opt else {
+        return Ok(None);
+    };
+    if !d.is_finite() || d <= 0.0 {
+        return Err("duration must be a positive finite number\n");
+    }
+    let dur = Duration::try_from_secs_f64(d).map_err(|_| "duration out of supported range\n")?;
+    let deadline = Instant::now()
+        .checked_add(dur)
+        .ok_or("duration overflows clock range\n")?;
+    Ok(Some(deadline))
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/discover.json", get(discover_json))
@@ -123,25 +174,10 @@ async fn status_json(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn device_xml(State(state): State<AppState>) -> Response {
-    let base = state.config.base_url();
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
-  <specVersion><major>1</major><minor>0</minor></specVersion>
-  <URLBase>{base}</URLBase>
-  <device>
-    <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
-    <friendlyName>{name}</friendlyName>
-    <manufacturer>SiliconDust</manufacturer>
-    <modelName>HDHR5-4K</modelName>
-    <modelNumber>HDHR5-4K</modelNumber>
-    <serialNumber>{id}</serialNumber>
-    <UDN>uuid:{id}</UDN>
-  </device>
-</root>"#,
-        base = base,
-        name = state.config.friendly_name,
-        id = state.config.device_id
+    let xml = build_device_xml(
+        &state.config.base_url(),
+        &state.config.friendly_name,
+        &state.config.device_id,
     );
     (
         StatusCode::OK,
@@ -188,14 +224,15 @@ async fn stream_channel(
         return (StatusCode::BAD_REQUEST, "invalid channel\n").into_response();
     }
 
+    let deadline = match parse_deadline(query.duration) {
+        Ok(dl) => dl,
+        Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
     let Some(lease) = state.mux.subscribe(&channel) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "all tuners busy\n").into_response();
     };
 
-    let deadline = query
-        .duration
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .map(|d| Instant::now() + Duration::from_secs_f64(d));
     let metrics = Arc::clone(&state.metrics);
 
     let stream = unfold(
@@ -237,4 +274,31 @@ async fn stream_channel(
         .header("Access-Control-Allow-Origin", "*")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_xml_escapes_reserved_chars() {
+        let xml = build_device_xml(
+            "http://192.168.1.10:5004",
+            "Living Room & Kitchen <\"A&B\">",
+            "10F00005",
+        );
+        assert!(xml.contains("Living Room &amp; Kitchen &lt;&quot;A&amp;B&quot;&gt;"));
+        assert!(!xml.contains("Living Room & Kitchen"));
+    }
+
+    #[test]
+    fn parse_deadline_rejects_invalid_or_overflowing_values() {
+        assert!(parse_deadline(None).unwrap().is_none());
+        assert!(parse_deadline(Some(1.5)).unwrap().is_some());
+        assert!(parse_deadline(Some(0.0)).is_err());
+        assert!(parse_deadline(Some(-5.0)).is_err());
+        assert!(parse_deadline(Some(f64::NAN)).is_err());
+        assert!(parse_deadline(Some(f64::INFINITY)).is_err());
+        assert!(parse_deadline(Some(1e300)).is_err());
+    }
 }

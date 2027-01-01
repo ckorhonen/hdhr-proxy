@@ -35,6 +35,14 @@ reconnect_initial_ms = 250
 reconnect_max_ms = 2000
 reconnect_max_attempts = 8
 
+# Upstream and shutdown timeouts (milliseconds).
+upstream_connect_timeout_ms = 5000
+upstream_header_timeout_ms = 10000
+upstream_read_timeout_ms = 10000
+lineup_timeout_ms = 5000
+lineup_error_backoff_ms = 5000
+shutdown_drain_ms = 5000
+
 # Broadcast discovery responder (SiliconDust binary UDP protocol).
 udp_discovery = true
 udp_bind_addr = "0.0.0.0:65001"

@@ -32,8 +32,10 @@ proptest! {
         let mut raw = garbage;
         raw.extend_from_slice(&make_ts_stream(n_pkts, 0x0100));
 
+        let mut fed_total = 0usize;
         let mut emitted_total = 0usize;
         for slice in raw.chunks(split) {
+            fed_total += slice.len();
             let (chunks, _, _) = framer.push(slice);
             for chunk in chunks {
                 prop_assert_eq!(chunk.len() % TS_PACKET_SIZE, 0);
@@ -47,6 +49,15 @@ proptest! {
             } else {
                 prop_assert!(framer.carry_len() < TS_PACKET_SIZE * 2);
             }
+            // Exact byte conservation (T3) after every push():
+            prop_assert_eq!(framer.pending_len() % TS_PACKET_SIZE, 0);
+            prop_assert_eq!(
+                fed_total,
+                emitted_total
+                    + framer.pending_len()
+                    + framer.stats().bytes_dropped as usize
+                    + framer.carry_len()
+            );
         }
         if let Some(tail) = framer.flush() {
             prop_assert_eq!(tail.len() % TS_PACKET_SIZE, 0);
@@ -55,7 +66,11 @@ proptest! {
             }
             emitted_total += tail.len();
         }
-        prop_assert!(emitted_total <= raw.len());
+        prop_assert_eq!(framer.pending_len(), 0);
+        prop_assert_eq!(
+            raw.len(),
+            emitted_total + framer.stats().bytes_dropped as usize + framer.carry_len()
+        );
     }
 
     #[test]
@@ -126,11 +141,12 @@ proptest! {
     }
 
     #[test]
-    fn lineup_filter_never_leaks_drm_when_hidden(
+    fn lineup_filter_never_leaks_drm_or_dash_even_with_aliases(
         entries in proptest::collection::vec(
-            (1u16..200, any::<bool>(), any::<bool>()),
-            0..30
-        )
+            (1u16..20, any::<bool>(), any::<bool>()),
+            0..20
+        ),
+        aliases in proptest::collection::vec((1u16..20, 1u16..20), 0..10),
     ) {
         let raw: Vec<LineupEntry> = entries
             .into_iter()
@@ -143,16 +159,20 @@ proptest! {
                 favorite: Some(u8::from(fav)),
                 drm: Some(u8::from(drm)),
                 url: format!("http://upstream:5004/auto/v{n}.1"),
-                dash_stream_url: None,
+                dash_stream_url: Some(format!("http://upstream:5004/auto/v{n}.1?format=dashstream")),
             })
             .collect();
-        let filter = LineupFilterConfig {
+        let mut filter = LineupFilterConfig {
             hide_drm: true,
             ..Default::default()
         };
+        for (a, t) in aliases {
+            filter.channel_aliases.insert(format!("{a}.1"), format!("{t}.1"));
+        }
         let out = filter_lineup(&raw, &filter, "http://192.168.1.10:5004");
         for e in out {
             prop_assert_ne!(e.drm, Some(1));
+            prop_assert!(e.dash_stream_url.is_none());
             prop_assert!(e.url.starts_with("http://192.168.1.10:5004/auto/v"));
         }
     }

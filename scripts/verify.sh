@@ -17,7 +17,7 @@ if ! command -v z3 >/dev/null 2>&1; then
 fi
 for f in proofs/*.smt2; do
   echo "--- $f ---"
-  out="$(z3 "$f")"
+  out="$(z3 -T:15 "$f")"
   echo "$out"
   if echo "$out" | grep -qvE '^unsat$'; then
     echo "FAIL: expected only 'unsat' from $f" >&2

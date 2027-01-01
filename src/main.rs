@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::UdpSocket;
+use tokio::sync::Notify;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -97,12 +98,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let device_id = parse_device_id_hex(&cfg.device_id).expect("validated hex device id");
     let bind_addr: SocketAddr = cfg.bind_addr.parse()?;
+    let drain_timeout = Duration::from_millis(cfg.shutdown_drain_ms);
     let config = Arc::new(cfg);
 
     let http = reqwest::Client::builder()
         .no_proxy()
         .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_millis(config.upstream_connect_timeout_ms))
         .pool_max_idle_per_host(8)
         .build()?;
 
@@ -152,9 +154,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics,
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    // Notify both axum's graceful shutdown and a bounded drain watchdog when SIGTERM/Ctrl-C fires.
+    let shutdown_started = Arc::new(Notify::new());
+    let shutdown_for_axum = Arc::clone(&shutdown_started);
+    let mux_for_sig = Arc::clone(&mux);
+    let udp_abort = udp_task.as_ref().map(|t| t.abort_handle());
+
+    let mut serve_fut = std::pin::pin!(std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            info!("shutdown signal received; closing active streams");
+            if let Some(handle) = udp_abort {
+                handle.abort();
+            }
+            mux_for_sig.shutdown();
+            shutdown_for_axum.notify_waiters();
+        })
+    ));
+
+    tokio::select! {
+        res = &mut serve_fut => {
+            res?;
+        }
+        _ = shutdown_started.notified() => {
+            if tokio::time::timeout(drain_timeout, &mut serve_fut).await.is_err() {
+                warn!(drain_ms = drain_timeout.as_millis(), "shutdown drain deadline reached; exiting");
+            }
+        }
+    }
 
     if let Some(t) = udp_task {
         t.abort();

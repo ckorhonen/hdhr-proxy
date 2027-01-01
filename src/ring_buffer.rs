@@ -56,12 +56,17 @@ impl RingBuffer {
         self.state.write().priming = Some(priming);
     }
 
+    /// Clears cached PAT/PMT priming packets (e.g., on upstream reconnect).
+    pub fn clear_priming(&self) {
+        self.state.write().priming = None;
+    }
+
     /// Appends one chunk (zero-copy `Bytes` move) and wakes waiting readers.
     pub fn push(&self, chunk: Bytes) -> u64 {
         let seq = {
             let mut st = self.state.write();
             let seq = st.write_seq;
-            let idx = (seq as usize) % st.capacity;
+            let idx = (seq % (st.capacity as u64)) as usize;
             st.slots[idx] = Some((seq, chunk));
             st.write_seq = seq + 1;
             seq
@@ -144,7 +149,7 @@ impl RingReader {
         }
 
         let seq = self.read_seq;
-        let idx = (seq as usize) % st.capacity;
+        let idx = (seq % (st.capacity as u64)) as usize;
         // Take reference (O(1) Arc bump on Bytes) without copying payload.
         let chunk = match st.slots[idx].as_ref() {
             Some((stored_seq, bytes)) if *stored_seq == seq => bytes.clone(),
@@ -182,7 +187,7 @@ impl RingReader {
                         self.read_seq = w.saturating_sub(back).max(oldest);
                     }
                     let seq = self.read_seq;
-                    let idx = (seq as usize) % st.capacity;
+                    let idx = (seq % (st.capacity as u64)) as usize;
                     if let Some((stored_seq, bytes)) = st.slots[idx].as_ref() {
                         if *stored_seq == seq {
                             let out = bytes.clone();
