@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 use tracing::warn;
 
@@ -24,6 +26,14 @@ pub struct LineupEntry {
     pub favorite: Option<u8>,
     #[serde(rename = "DRM", skip_serializing_if = "Option::is_none")]
     pub drm: Option<u8>,
+    #[serde(rename = "SignalStrength", skip_serializing_if = "Option::is_none")]
+    pub signal_strength: Option<u8>,
+    #[serde(rename = "SignalQuality", skip_serializing_if = "Option::is_none")]
+    pub signal_quality: Option<u8>,
+    #[serde(rename = "Enabled", skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<u8>,
+    #[serde(rename = "Tags", skip_serializing_if = "Option::is_none")]
+    pub tags: Option<String>,
     #[serde(rename = "URL")]
     pub url: String,
     #[serde(rename = "DashStreamURL", skip_serializing_if = "Option::is_none")]
@@ -164,11 +174,46 @@ struct CachedLineup {
     entries: Vec<LineupEntry>,
 }
 
+struct CachedAuth {
+    fetched_at: Option<Instant>,
+    last_error_at: Option<Instant>,
+    device_auth: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpstreamDiscoverAuth {
+    #[serde(rename = "DeviceAuth")]
+    device_auth: Option<String>,
+}
+
+/// Validates a `POST /lineup.post` query string against allowed HDHomeRun parameters.
+pub fn validate_lineup_post_query(raw_query: &str) -> Result<(), &'static str> {
+    if raw_query.is_empty()
+        || raw_query
+            .chars()
+            .any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        return Err("unsupported lineup.post query");
+    }
+    for pair in raw_query.split('&') {
+        let Some((key, _val)) = pair.split_once('=') else {
+            return Err("unsupported lineup.post query");
+        };
+        if !matches!(key, "scan" | "source" | "favorite" | "show") {
+            return Err("unsupported lineup.post query");
+        }
+    }
+    Ok(())
+}
+
 pub struct LineupCache {
     config: Arc<Config>,
     http: reqwest::Client,
     cache: RwLock<CachedLineup>,
     refresh_lock: Mutex<()>,
+    auth_cache: RwLock<CachedAuth>,
+    auth_refresh_lock: Mutex<()>,
+    was_scanning: AtomicBool,
 }
 
 impl LineupCache {
@@ -182,26 +227,175 @@ impl LineupCache {
                 entries: Vec::new(),
             }),
             refresh_lock: Mutex::new(()),
+            auth_cache: RwLock::new(CachedAuth {
+                fetched_at: None,
+                last_error_at: None,
+                device_auth: None,
+            }),
+            auth_refresh_lock: Mutex::new(()),
+            was_scanning: AtomicBool::new(false),
         })
     }
 
-    fn is_fresh_or_backed_off(
-        &self,
-        c: &CachedLineup,
+    fn timestamps_fresh(
+        fetched_at: Option<Instant>,
+        last_error_at: Option<Instant>,
         ttl: Duration,
         err_backoff: Duration,
     ) -> bool {
-        if let Some(fetched) = c.fetched_at {
+        if let Some(fetched) = fetched_at {
             if fetched.elapsed() < ttl {
                 return true;
             }
         }
-        if let Some(err_at) = c.last_error_at {
+        if let Some(err_at) = last_error_at {
             if err_at.elapsed() < err_backoff {
                 return true;
             }
         }
         false
+    }
+
+    /// Invalidates cached lineup entries so the next `get()` fetches immediately.
+    pub async fn invalidate(&self) {
+        let mut guard = self.cache.write().await;
+        guard.fetched_at = None;
+        guard.last_error_at = None;
+    }
+
+    /// Returns cached upstream `DeviceAuth` without blocking (for UDP discovery replies).
+    pub fn cached_device_auth(&self) -> Option<String> {
+        self.auth_cache
+            .try_read()
+            .ok()
+            .and_then(|g| g.device_auth.clone())
+    }
+
+    /// Fetches and caches upstream `DeviceAuth` from `{upstream_url}/discover.json`.
+    /// Never logs the credential value.
+    pub async fn device_auth(&self) -> Option<String> {
+        let ttl = Duration::from_secs(self.config.lineup_cache_ttl_secs);
+        let err_backoff = Duration::from_millis(self.config.lineup_error_backoff_ms);
+        let req_timeout = Duration::from_millis(self.config.lineup_timeout_ms);
+
+        {
+            let guard = self.auth_cache.read().await;
+            if Self::timestamps_fresh(guard.fetched_at, guard.last_error_at, ttl, err_backoff) {
+                return guard.device_auth.clone();
+            }
+        }
+
+        let _refresh_guard = self.auth_refresh_lock.lock().await;
+        {
+            let guard = self.auth_cache.read().await;
+            if Self::timestamps_fresh(guard.fetched_at, guard.last_error_at, ttl, err_backoff) {
+                return guard.device_auth.clone();
+            }
+        }
+
+        let url = format!("{}/discover.json", self.config.upstream_url);
+        let fetch_res = self.http.get(&url).timeout(req_timeout).send().await;
+        match fetch_res {
+            Ok(resp) if resp.status().is_success() => {
+                match tokio::time::timeout(req_timeout, resp.json::<UpstreamDiscoverAuth>()).await {
+                    Ok(Ok(disc)) => {
+                        let auth = disc.device_auth.filter(|s| !s.is_empty());
+                        let mut guard = self.auth_cache.write().await;
+                        guard.fetched_at = Some(Instant::now());
+                        guard.last_error_at = None;
+                        guard.device_auth = auth.clone();
+                        return auth;
+                    }
+                    Ok(Err(e)) => warn!("failed to decode upstream discover.json: {e}"),
+                    Err(_) => warn!("timed out reading upstream discover.json body"),
+                }
+            }
+            Ok(resp) => warn!(status = %resp.status(), "upstream discover.json HTTP error"),
+            Err(e) => warn!(error = ?e, "failed to fetch upstream discover.json"),
+        }
+
+        let mut guard = self.auth_cache.write().await;
+        guard.last_error_at = Some(Instant::now());
+        guard.device_auth.clone()
+    }
+
+    /// Proxies `GET /lineup_status.json` from upstream, invalidating cached lineup entries
+    /// once a running scan finishes (`ScanInProgress` transitions `1` -> `0`).
+    pub async fn lineup_status(&self) -> Value {
+        let req_timeout = Duration::from_millis(self.config.lineup_timeout_ms);
+        let url = format!("{}/lineup_status.json", self.config.upstream_url);
+        let fetch_res = self.http.get(&url).timeout(req_timeout).send().await;
+        match fetch_res {
+            Ok(resp) if resp.status().is_success() => {
+                match tokio::time::timeout(req_timeout, resp.json::<Value>()).await {
+                    Ok(Ok(val)) if val.is_object() => {
+                        let scanning = val.get("ScanInProgress").and_then(Value::as_u64) == Some(1);
+                        if scanning {
+                            self.was_scanning.store(true, Ordering::Release);
+                        } else if self.was_scanning.swap(false, Ordering::AcqRel) {
+                            self.invalidate().await;
+                        }
+                        return val;
+                    }
+                    Ok(Ok(_)) => warn!("upstream lineup_status.json was not a JSON object"),
+                    Ok(Err(e)) => warn!("failed to decode upstream lineup_status.json: {e}"),
+                    Err(_) => warn!("timed out reading upstream lineup_status.json body"),
+                }
+            }
+            Ok(resp) => warn!(status = %resp.status(), "upstream lineup_status.json HTTP error"),
+            Err(e) => warn!(error = ?e, "failed to fetch upstream lineup_status.json"),
+        }
+        serde_json::to_value(LineupStatus::default()).unwrap_or(Value::Null)
+    }
+
+    /// Validates and proxies `POST /lineup.post?<query>` to upstream with the `Origin` and
+    /// `Referer` headers required by HDHomeRun firmware `20261224`.
+    pub async fn post_lineup(
+        &self,
+        raw_query: &str,
+    ) -> Result<(u16, String, String), (&'static str, u16)> {
+        if let Err(msg) = validate_lineup_post_query(raw_query) {
+            return Err((msg, 400));
+        }
+
+        let req_timeout = Duration::from_millis(self.config.lineup_timeout_ms);
+        let url = format!("{}/lineup.post?{}", self.config.upstream_url, raw_query);
+        let origin = self.config.upstream_url.clone();
+        let referer = format!("{}/lineup.html", self.config.upstream_url);
+        let res = self
+            .http
+            .post(&url)
+            .header("Origin", origin)
+            .header("Referer", referer)
+            .timeout(req_timeout)
+            .send()
+            .await;
+
+        match res {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("text/plain; charset=utf-8")
+                    .to_string();
+                let body = tokio::time::timeout(req_timeout, resp.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                if raw_query.split('&').any(|p| p == "scan=start") {
+                    self.was_scanning.store(true, Ordering::Release);
+                }
+                self.invalidate().await;
+                Ok((status, content_type, body))
+            }
+            Err(e) => {
+                warn!(error = ?e, "failed to proxy lineup.post to upstream");
+                Err(("upstream lineup.post failed", 502))
+            }
+        }
     }
 
     /// Returns the filtered lineup using singleflight refresh coalescing and failure backoff.
@@ -212,7 +406,7 @@ impl LineupCache {
 
         {
             let guard = self.cache.read().await;
-            if self.is_fresh_or_backed_off(&guard, ttl, err_backoff) {
+            if Self::timestamps_fresh(guard.fetched_at, guard.last_error_at, ttl, err_backoff) {
                 return guard.entries.clone();
             }
         }
@@ -221,7 +415,7 @@ impl LineupCache {
         let _refresh_guard = self.refresh_lock.lock().await;
         {
             let guard = self.cache.read().await;
-            if self.is_fresh_or_backed_off(&guard, ttl, err_backoff) {
+            if Self::timestamps_fresh(guard.fetched_at, guard.last_error_at, ttl, err_backoff) {
                 return guard.entries.clone();
             }
         }
@@ -272,6 +466,10 @@ mod tests {
                 hd: Some(1),
                 favorite: Some(1),
                 drm: Some(0),
+                signal_strength: None,
+                signal_quality: None,
+                enabled: None,
+                tags: None,
                 url: "http://upstream:5004/auto/v2.1".into(),
                 dash_stream_url: None,
             },
@@ -283,6 +481,10 @@ mod tests {
                 hd: Some(1),
                 favorite: Some(1),
                 drm: Some(1),
+                signal_strength: None,
+                signal_quality: None,
+                enabled: None,
+                tags: None,
                 url: "http://upstream:5004/auto/v102.1".into(),
                 dash_stream_url: Some("http://upstream:5004/auto/v102.1?format=dashstream".into()),
             },
@@ -294,6 +496,10 @@ mod tests {
                 hd: Some(1),
                 favorite: Some(1),
                 drm: Some(0),
+                signal_strength: None,
+                signal_quality: None,
+                enabled: None,
+                tags: None,
                 url: "http://upstream:5004/auto/v107.1".into(),
                 dash_stream_url: Some("http://upstream:5004/auto/v107.1?format=dashstream".into()),
             },
@@ -305,6 +511,10 @@ mod tests {
                 hd: Some(0),
                 favorite: Some(0),
                 drm: Some(0),
+                signal_strength: None,
+                signal_quality: None,
+                enabled: None,
+                tags: None,
                 url: "http://upstream:5004/auto/v13.3".into(),
                 dash_stream_url: None,
             },

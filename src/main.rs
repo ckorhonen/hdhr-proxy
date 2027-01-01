@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use hdhr_proxy::config::Config;
-use hdhr_proxy::discovery::{parse_device_id_hex, run_udp_responder};
+use hdhr_proxy::discovery::{parse_device_id_hex, run_udp_responder_with_auth};
 use hdhr_proxy::lineup::LineupCache;
 use hdhr_proxy::metrics::Metrics;
 use hdhr_proxy::mux::TunerMux;
@@ -112,6 +112,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mux = TunerMux::new(Arc::clone(&config), http.clone(), Arc::clone(&metrics));
     let lineup = LineupCache::new(Arc::clone(&config), http);
 
+    // Prime upstream DeviceAuth in memory asynchronously without blocking startup.
+    let lineup_prime = Arc::clone(&lineup);
+    tokio::spawn(async move {
+        let _ = lineup_prime.device_auth().await;
+    });
+
     let udp_task = if config.udp_discovery {
         let udp_addr: SocketAddr = config.udp_bind_addr.parse()?;
         match UdpSocket::bind(udp_addr).await {
@@ -119,12 +125,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let base_url = config.base_url();
                 let tuner_count = config.max_tuners.min(u8::MAX as usize) as u8;
                 let m = Arc::clone(&metrics);
-                Some(tokio::spawn(run_udp_responder(
+                let l = Arc::clone(&lineup);
+                Some(tokio::spawn(run_udp_responder_with_auth(
                     sock,
                     device_id,
                     tuner_count,
                     base_url,
                     m,
+                    Some(l),
                 )))
             }
             Err(e) => {

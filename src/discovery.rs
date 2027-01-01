@@ -6,6 +6,7 @@ use thiserror::Error;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use crate::lineup::LineupCache;
 use crate::metrics::Metrics;
 
 pub const HDHR_DISCOVER_REQ: u16 = 0x0002;
@@ -242,6 +243,15 @@ impl DiscoveryPacket {
         }
     }
 
+    pub fn with_device_auth(mut self, auth: &str) -> Self {
+        self.tlvs.retain(|t| t.tag != TAG_DEVICE_AUTH);
+        self.tlvs.push(Tlv {
+            tag: TAG_DEVICE_AUTH,
+            value: auth.as_bytes().to_vec(),
+        });
+        self
+    }
+
     pub fn matches_tuner_request(&self, our_device_id: u32) -> bool {
         if self.packet_type != HDHR_DISCOVER_REQ {
             return false;
@@ -264,14 +274,28 @@ pub async fn run_udp_responder(
     base_url: String,
     metrics: Arc<Metrics>,
 ) {
-    let reply_bytes =
-        match DiscoveryPacket::build_discover_reply(device_id, tuner_count, &base_url).encode() {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("failed to encode static discovery reply: {e}");
-                return;
-            }
-        };
+    run_udp_responder_with_auth(socket, device_id, tuner_count, base_url, metrics, None).await;
+}
+
+/// Runs the HDHomeRun UDP discovery responder loop, attaching upstream `DeviceAuth` (tag `0x2B`)
+/// whenever cached in `lineup_cache`. Never logs the credential value.
+pub async fn run_udp_responder_with_auth(
+    socket: UdpSocket,
+    device_id: u32,
+    tuner_count: u8,
+    base_url: String,
+    metrics: Arc<Metrics>,
+    lineup_cache: Option<Arc<LineupCache>>,
+) {
+    let base_reply = DiscoveryPacket::build_discover_reply(device_id, tuner_count, &base_url);
+    let static_reply_bytes = match base_reply.encode() {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("failed to encode static discovery reply: {e}");
+            return;
+        }
+    };
+    let mut cached_auth: Option<(String, Vec<u8>)> = None;
 
     let local_addr: Result<SocketAddr, _> = socket.local_addr();
     info!(
@@ -288,7 +312,26 @@ pub async fn run_udp_responder(
                 if let Ok(pkt) = DiscoveryPacket::decode(&buf[..n]) {
                     if pkt.matches_tuner_request(device_id) {
                         metrics.udp_discoveries.fetch_add(1, Ordering::Relaxed);
-                        if let Err(e) = socket.send_to(&reply_bytes, peer).await {
+                        let bytes = if let Some(auth) = lineup_cache
+                            .as_ref()
+                            .and_then(|c| c.cached_device_auth())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let need_rebuild = cached_auth.as_ref().is_none_or(|(k, _)| k != &auth);
+                            if need_rebuild {
+                                if let Ok(enc) = base_reply.clone().with_device_auth(&auth).encode()
+                                {
+                                    cached_auth = Some((auth, enc));
+                                }
+                            }
+                            cached_auth
+                                .as_ref()
+                                .map(|(_, b)| b.as_slice())
+                                .unwrap_or(&static_reply_bytes)
+                        } else {
+                            &static_reply_bytes
+                        };
+                        if let Err(e) = socket.send_to(bytes, peer).await {
                             debug!(%peer, "failed to send discovery reply: {e}");
                         }
                     }

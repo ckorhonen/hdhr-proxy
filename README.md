@@ -41,7 +41,7 @@ Core state-machine and buffer invariants are backed by **three layers** of verif
 | **Z3 SMT-LIB2 proofs** (`proofs/*.smt2`) | `16` deductive checks across `ring_buffer.smt2` (`P1`–`P5`), `tuner_mux.smt2` (`M1`–`M5`), and `ts_framer.smt2` (`T1`–`T4`, including `pending_out` conservation) | **All `unsat`** (no counterexamples exist) |
 | **Exhaustive BFS model check** (`tests/model_check.rs`) | Explicit-state exploration over the real `PoolCore` struct (capacity bounds, grace biconditional, no false rejection, occupied & reallocated stale-generation safety, `clear()`, drain liveness) | **`607` unique states, `3,885` transitions verified** |
 | **Property-based fuzzing** (`tests/proptest_suite.rs`) | Random byte splits/garbage and exact byte conservation for `TsFramer`, random push/read/lag schedules for `RingBuffer`, TLV/CRC bitflip fuzzing for `DiscoveryPacket`, Device ID checksums, DRM + alias lineup filter invariants | **`5/5` suites passing** *(caught and eliminated a real `prebuf == 0` overrun-flag edge case during development)* |
-| **E2E integration tests** (`tests/integration_e2e.rs`) | In-process mock HDHomeRun server verifying 1-to-4 sharing, grace reuse/eviction, `503` full rejection, empty-`200` retry exhaustion, stalled-upstream read timeout/reconnect, singleflight lineup refresh & error backoff, observable filtered-subprocess cleanup, silent-filter & noisy-filter non-starving timeouts, empty-`200` EOF, broken-stdin, post-progress stalled-stdin, nonzero-exit, and truncated-body filter retry exhaustion, clean shutdown, `400` invalid duration, `DashStreamURL` omission, and UDP `65001` discovery round-trip | **`16/16` passing** |
+| **E2E integration tests** (`tests/integration_e2e.rs`) | In-process mock HDHomeRun server verifying 1-to-4 sharing, grace reuse/eviction, `503` full rejection, empty-`200` retry exhaustion, stalled-upstream read timeout/reconnect, singleflight lineup refresh & error backoff, observable filtered-subprocess cleanup, silent-filter & noisy-filter non-starving timeouts, empty-`200` EOF, broken-stdin, post-progress stalled-stdin, nonzero-exit, and truncated-body filter retry exhaustion, clean shutdown, `400` invalid duration, `DashStreamURL` omission, `lineup_status.json`/`lineup.post`/`lineup.xml`/`DeviceAuth` passthrough, and UDP `65001` discovery round-trip | **`17/17` passing** |
 
 Run the entire verification gate locally:
 
@@ -118,9 +118,11 @@ docker compose up -d --build
 
 | Path | Description |
 |---|---|
-| `GET /discover.json` | Virtual HDHomeRun identity and URLs |
-| `GET /lineup.json` | Filtered channel lineup with rewritten stream URLs |
-| `GET /lineup_status.json` | Lineup scan status |
+| `GET /discover.json` | Virtual HDHomeRun identity, URLs, and upstream `DeviceAuth` passthrough (in-memory only) |
+| `GET /lineup.json` | Filtered channel lineup with rewritten stream URLs (omits `DashStreamURL`) |
+| `GET /lineup.xml` | XML representation of the filtered channel lineup |
+| `GET /lineup_status.json` | Proxied upstream lineup scan status (invalidates lineup cache when scan completes) |
+| `POST /lineup.post` | Proxied channel-scan/lineup action (adds `Origin`/`Referer` headers and invalidates cache) |
 | `GET /status.json` | Live virtual tuner slot state (`active` / `grace` / idle) |
 | `GET /device.xml` | UPnP device descriptor |
 | `GET /auto/{channel}` / `/tuner/{channel}` | MPEG-TS stream (`video/mp2t`), optional `?duration=<secs>` |

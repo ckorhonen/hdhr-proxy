@@ -4,19 +4,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::http::{header, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
+use tracing::{info, warn};
 
 use crate::config::Config;
-use crate::lineup::{resolve_channel, LineupCache, LineupStatus};
+use crate::lineup::{resolve_channel, LineupCache, LineupEntry};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::mux::TunerMux;
 
@@ -40,6 +41,8 @@ struct DiscoverJson {
     firmware_version: String,
     #[serde(rename = "DeviceID")]
     device_id: String,
+    #[serde(rename = "DeviceAuth", skip_serializing_if = "Option::is_none")]
+    device_auth: Option<String>,
     #[serde(rename = "BaseURL")]
     base_url: String,
     #[serde(rename = "LineupURL")]
@@ -112,11 +115,51 @@ fn parse_deadline(duration_opt: Option<f64>) -> Result<Option<Instant>, &'static
     Ok(Some(deadline))
 }
 
+pub fn build_lineup_xml(entries: &[LineupEntry]) -> String {
+    let mut xml =
+        String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Lineup>");
+    for e in entries {
+        xml.push_str("<Program>");
+        xml.push_str(&format!(
+            "<GuideNumber>{}</GuideNumber><GuideName>{}</GuideName>",
+            xml_escape(&e.guide_number),
+            xml_escape(&e.guide_name)
+        ));
+        if let Some(ref vc) = e.video_codec {
+            xml.push_str(&format!("<VideoCodec>{}</VideoCodec>", xml_escape(vc)));
+        }
+        if let Some(ref ac) = e.audio_codec {
+            xml.push_str(&format!("<AudioCodec>{}</AudioCodec>", xml_escape(ac)));
+        }
+        if let Some(hd) = e.hd {
+            xml.push_str(&format!("<HD>{hd}</HD>"));
+        }
+        if let Some(fav) = e.favorite {
+            xml.push_str(&format!("<Favorite>{fav}</Favorite>"));
+        }
+        if let Some(drm) = e.drm {
+            xml.push_str(&format!("<DRM>{drm}</DRM>"));
+        }
+        if let Some(ss) = e.signal_strength {
+            xml.push_str(&format!("<SignalStrength>{ss}</SignalStrength>"));
+        }
+        if let Some(sq) = e.signal_quality {
+            xml.push_str(&format!("<SignalQuality>{sq}</SignalQuality>"));
+        }
+        xml.push_str(&format!("<URL>{}</URL>", xml_escape(&e.url)));
+        xml.push_str("</Program>\n");
+    }
+    xml.push_str("</Lineup>");
+    xml
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/discover.json", get(discover_json))
         .route("/lineup.json", get(lineup_json))
+        .route("/lineup.xml", get(lineup_xml))
         .route("/lineup_status.json", get(lineup_status_json))
+        .route("/lineup.post", post(lineup_post))
         .route("/status.json", get(status_json))
         .route("/device.xml", get(device_xml))
         .route("/auto/{channel}", get(stream_channel))
@@ -124,6 +167,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/stats", get(api_stats))
         .route("/metrics", get(prometheus_metrics))
+        .fallback(unhandled_request)
         .with_state(state)
 }
 
@@ -149,24 +193,65 @@ pub fn bind_tuned_listener(addr: SocketAddr, sndbuf_bytes: usize) -> std::io::Re
 
 async fn discover_json(State(state): State<AppState>) -> Json<DiscoverJson> {
     let base = state.config.base_url();
+    let device_auth = state.lineup.device_auth().await;
+    info!(
+        has_device_auth = device_auth.is_some(),
+        "served discover.json"
+    );
     Json(DiscoverJson {
         friendly_name: state.config.friendly_name.clone(),
         model_number: "HDHR5-4K".to_string(),
         firmware_name: "hdhr-proxy".to_string(),
         firmware_version: env!("CARGO_PKG_VERSION").to_string(),
         device_id: state.config.device_id.clone(),
+        device_auth,
         lineup_url: format!("{base}/lineup.json"),
         base_url: base,
         tuner_count: state.config.max_tuners,
     })
 }
 
-async fn lineup_json(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.lineup.get().await)
+async fn lineup_json(State(state): State<AppState>, uri: Uri) -> impl IntoResponse {
+    let entries = state.lineup.get().await;
+    info!(%uri, count = entries.len(), "served lineup.json");
+    Json(entries)
 }
 
-async fn lineup_status_json() -> Json<LineupStatus> {
-    Json(LineupStatus::default())
+async fn lineup_xml(State(state): State<AppState>) -> Response {
+    let entries = state.lineup.get().await;
+    info!(count = entries.len(), "served lineup.xml");
+    let xml = build_lineup_xml(&entries);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        xml,
+    )
+        .into_response()
+}
+
+async fn lineup_status_json(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.lineup.lineup_status().await)
+}
+
+async fn lineup_post(State(state): State<AppState>, RawQuery(raw_query): RawQuery) -> Response {
+    let query = raw_query.unwrap_or_default();
+    match state.lineup.post_lineup(&query).await {
+        Ok((status_code, content_type, body)) => {
+            info!(%query, status = status_code, "proxied lineup.post");
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY);
+            (status, [(header::CONTENT_TYPE, content_type)], body).into_response()
+        }
+        Err((msg, status_code)) => {
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_REQUEST);
+            warn!(%query, status = status_code, %msg, "rejected or failed lineup.post");
+            (status, format!("{msg}\n")).into_response()
+        }
+    }
+}
+
+async fn unhandled_request(method: Method, uri: Uri) -> Response {
+    warn!(%method, %uri, "unhandled HTTP request");
+    (StatusCode::NOT_FOUND, "not found\n").into_response()
 }
 
 async fn status_json(State(state): State<AppState>) -> impl IntoResponse {

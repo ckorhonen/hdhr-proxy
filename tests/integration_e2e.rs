@@ -699,3 +699,168 @@ async fn udp_discovery_round_trip() {
     assert_eq!(metrics.udp_discoveries.load(Ordering::Relaxed), 1);
     task.abort();
 }
+
+#[tokio::test]
+async fn lineup_scan_post_status_xml_and_device_auth_passthrough() {
+    use axum::extract::RawQuery;
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use std::sync::atomic::AtomicBool;
+
+    let scanned = Arc::new(AtomicBool::new(false));
+    let saw_headers = Arc::new(AtomicBool::new(false));
+    let scanned_lineup = Arc::clone(&scanned);
+    let scanned_status = Arc::clone(&scanned);
+    let scanned_post = Arc::clone(&scanned);
+    let saw_headers_post = Arc::clone(&saw_headers);
+
+    let app = Router::new()
+        .route(
+            "/discover.json",
+            get(|| async {
+                Json(serde_json::json!({
+                    "FriendlyName": "Upstream HDHR",
+                    "DeviceID": "10800001",
+                    "DeviceAuth": "test-auth-token"
+                }))
+            }),
+        )
+        .route(
+            "/lineup_status.json",
+            get(move || {
+                let s = Arc::clone(&scanned_status);
+                async move {
+                    Json(serde_json::json!({
+                        "ScanInProgress": if s.load(Ordering::SeqCst) { 1 } else { 0 },
+                        "ScanPossible": 1,
+                        "Source": "Antenna",
+                        "SourceList": ["Antenna", "Cable"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/lineup.json",
+            get(move || {
+                let s = Arc::clone(&scanned_lineup);
+                async move {
+                    if s.load(Ordering::SeqCst) {
+                        Json(serde_json::json!([
+                            {"GuideNumber":"2.1","GuideName":"CBS","VideoCodec":"MPEG2","AudioCodec":"AC3","HD":1,"Favorite":1,"DRM":0,"SignalStrength":87,"SignalQuality":77,"URL":"http://mock/auto/v2.1","DashStreamURL":"http://mock/auto/v2.1?format=dashstream"},
+                            {"GuideNumber":"4.1","GuideName":"NBC","VideoCodec":"MPEG2","AudioCodec":"AC3","HD":1,"Favorite":1,"DRM":0,"SignalStrength":86,"SignalQuality":77,"URL":"http://mock/auto/v4.1"}
+                        ]))
+                    } else {
+                        Json(serde_json::json!([
+                            {"GuideNumber":"2.1","GuideName":"CBS","VideoCodec":"MPEG2","AudioCodec":"AC3","HD":1,"Favorite":1,"DRM":0,"SignalStrength":87,"SignalQuality":77,"URL":"http://mock/auto/v2.1","DashStreamURL":"http://mock/auto/v2.1?format=dashstream"}
+                        ]))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/lineup.post",
+            post(move |headers: HeaderMap, RawQuery(q): RawQuery| {
+                let s = Arc::clone(&scanned_post);
+                let h = Arc::clone(&saw_headers_post);
+                async move {
+                    if headers.contains_key("origin") && headers.contains_key("referer") {
+                        h.store(true, Ordering::SeqCst);
+                    }
+                    if q.as_deref().unwrap_or("").contains("scan=start") {
+                        s.store(true, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, "ok")
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = base_cfg(up, 2, 0);
+    cfg.lineup_cache_ttl_secs = 60;
+    let (proxy, _mux, _metrics) = spawn_proxy_with_cfg(cfg).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. discover.json exposes upstream DeviceAuth.
+    let disc: serde_json::Value = client
+        .get(format!("http://{proxy}/discover.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disc["DeviceAuth"], "test-auth-token");
+
+    // 2. lineup_status.json proxies ScanPossible=1.
+    let st_json: serde_json::Value = client
+        .get(format!("http://{proxy}/lineup_status.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_json["ScanPossible"], 1);
+    assert_eq!(st_json["ScanInProgress"], 0);
+
+    // 3. Initial lineup.json caches 1 channel with SignalStrength/SignalQuality preserved.
+    let before: serde_json::Value = client
+        .get(format!("http://{proxy}/lineup.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    assert_eq!(before[0]["SignalStrength"], 87);
+    assert_eq!(before[0]["SignalQuality"], 77);
+    assert!(before[0].get("DashStreamURL").is_none());
+
+    // 4. Unsupported query on lineup.post is rejected with 400.
+    let bad = client
+        .post(format!("http://{proxy}/lineup.post?bad=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Valid scan=start forwards Origin+Referer and invalidates LineupCache immediately.
+    let ok = client
+        .post(format!(
+            "http://{proxy}/lineup.post?scan=start&source=Antenna"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(saw_headers.load(Ordering::SeqCst));
+
+    let after: serde_json::Value = client
+        .get(format!("http://{proxy}/lineup.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after.as_array().unwrap().len(), 2);
+
+    // 6. lineup.xml includes both programs and omits DashStreamURL.
+    let xml = client
+        .get(format!("http://{proxy}/lineup.xml"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(xml.contains("<GuideNumber>2.1</GuideNumber>"));
+    assert!(xml.contains("<GuideNumber>4.1</GuideNumber>"));
+    assert!(!xml.contains("DashStreamURL"));
+}

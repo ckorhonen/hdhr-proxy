@@ -158,6 +158,10 @@ proptest! {
                 hd: Some(1),
                 favorite: Some(u8::from(fav)),
                 drm: Some(u8::from(drm)),
+                signal_strength: None,
+                signal_quality: None,
+                enabled: None,
+                tags: None,
                 url: format!("http://upstream:5004/auto/v{n}.1"),
                 dash_stream_url: Some(format!("http://upstream:5004/auto/v{n}.1?format=dashstream")),
             })
